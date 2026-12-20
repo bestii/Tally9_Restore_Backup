@@ -34,6 +34,10 @@ Reaching it means two things: someone at the shop can answer "is my data safe?" 
 
 <!-- empty at charting; append one line per resolved ticket -->
 
+- [Tally ERP 9 on-disk layout and safe-copy rules](issues/01-erp9-disk-layout.md): Copy all non-`.tsf` files from each 5-digit company folder (`Company.900`, `CmpSave.900`, `Manager.900`, `TranMgr.900`, `LinkMgr.900` + any release-specific files), exclude `*.tsf`, discover Data path via app config → `tally.ini` → default `C:\Users\Public\Tally.ERP9\Data`, and flag `<= 1 KB` `Manager.900`/`TranMgr.900` as corrupt.
+- [Tally ERP 9 process lifecycle for the exit launcher](issues/02-erp9-process-lifecycle.md): Poll until zero `tally.exe` processes exist (ignoring `Tallygatewayserver.exe`) for a 5 s quiet window, then probe `.900` locks; single-PID wait fails on self-restarts and multiple instances.
+- [Packaging a single-file tray .exe on Windows with Python 3.13](issues/03-tray-exe-packaging.md): Ship PyInstaller `6.22.3` `--onefile --windowed --noupx` with `pystray` + Pillow, file logging under `%LOCALAPPDATA%\TallyBackup\logs\`, `HKCU\...\Run` autostart via `winreg`, USB delivery to avoid SmartScreen Mark-of-the-Web, and `--onedir` fallback.
+
 ## Not yet specified
 
 - **Autostart and reboot behaviour** — how the tray app starts at login, survives a reboot, and what it shows when it has never run.
