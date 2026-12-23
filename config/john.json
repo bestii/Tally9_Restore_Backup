@@ -1,0 +1,10 @@
+{
+  "machineName": "john",
+  "displayName": "John",
+  "dropboxArchiveDir": "C:\\Users\\john\\Dropbox\\TallySync\\archive",
+  "backupOutboxDir": "C:\\TallySync\\outbox",
+  "restoreDir": "C:\\TallySync\\restore",
+  "stateDir": "C:\\TallySync\\state",
+  "logDir": "C:\\TallySync\\logs",
+  "workDir": "C:\\TallySync\\work"
+}
