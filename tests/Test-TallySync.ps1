@@ -850,6 +850,7 @@ function Test-InvalidOrMissingConfig {
     Write-TextFile -Path $backupPath -Text 'must remain untouched'
     $notSetup = 'Tally Sync is not set up correctly. Check C:\TallySync\tally-sync.config.json.'
     $logBeforeExists = [System.IO.File]::Exists($m.LogFile)
+    $stateBefore = Get-StateDirSnapshot -Machine $m
 
     $missingConfig = Join-Path $ws.Root 'does-not-exist.json'
     $res1 = Invoke-TallySync -Operation Upload -ConfigPath $missingConfig
@@ -883,8 +884,41 @@ function Test-InvalidOrMissingConfig {
     $res4 = Invoke-TallySync -Operation Upload -ConfigPath $relativeConfig
     Assert-CleanInvocation -Result $res4 -ExpectedExitCode 1 -ExpectedMessage $notSetup -Context 'relative path config'
 
+    $pathVariants = @(
+        @{ Name = 'root-relative path config'; Value = '\outbox' },
+        @{ Name = 'drive-relative path config'; Value = 'C:outbox' }
+    )
+    $variantIndex = 0
+    foreach ($variant in $pathVariants) {
+        $variantIndex = $variantIndex + 1
+        $badCfg = [ordered]@{
+            machineName = 'bestin'
+            displayName = 'Bestin'
+            dropboxArchiveDir = $ws.Archive
+            backupOutboxDir = $variant.Value
+            restoreDir = $m.Restore
+            stateDir = $m.StateDir
+            logDir = $m.LogDir
+            workDir = $m.WorkDir
+        }
+        $variantPath = Join-Path $ws.Root ('path-variant-' + $variantIndex + '.json')
+        Write-TextFile -Path $variantPath -Text ($badCfg | ConvertTo-Json -Depth 5)
+        $variantRes = Invoke-TallySync -Operation Upload -ConfigPath $variantPath
+        Assert-CleanInvocation -Result $variantRes -ExpectedExitCode 1 -ExpectedMessage $notSetup -Context $variant.Name
+    }
+
+    $wrongCaseConfig = Join-Path $ws.Root 'wrong-case-field.json'
+    $wrongCaseRaw = [System.IO.File]::ReadAllText($m.ConfigPath, [System.Text.Encoding]::UTF8)
+    $wrongCaseRaw = $wrongCaseRaw.Replace('"machineName"', '"MachineName"')
+    Write-TextFile -Path $wrongCaseConfig -Text $wrongCaseRaw
+    $resWrongCase = Invoke-TallySync -Operation Upload -ConfigPath $wrongCaseConfig
+    Assert-CleanInvocation -Result $resWrongCase -ExpectedExitCode 1 -ExpectedMessage $notSetup -Context 'wrong-case config field'
+
     Assert-Equal 0 (Get-ArchiveSetDirs -Archive $ws.Archive).Count 'invalid config creates no archive set'
     Assert-True ([System.IO.File]::Exists($backupPath)) 'invalid config leaves outbox untouched'
+    Assert-Equal 'must remain untouched' ([System.IO.File]::ReadAllText($backupPath)) 'invalid config leaves outbox content untouched'
+    Assert-Equal $stateBefore (Get-StateDirSnapshot -Machine $m) 'invalid config leaves state dir untouched'
+    Assert-Equal '' (Get-DirectoryEntriesSnapshot -Path $m.WorkDir) 'invalid config leaves work dir untouched'
     Assert-Equal $logBeforeExists ([System.IO.File]::Exists($m.LogFile)) 'invalid config does not create log'
     Assert-False ([System.IO.File]::Exists($m.StateFile)) 'invalid config does not create state'
 }
@@ -1303,6 +1337,213 @@ function Test-DownloadInvalidManifestSchemasNoFallback {
     Assert-NoStageLeftovers -Machine $m -Context 'invalid manifest schema variants'
 }
 
+function Test-DownloadManifestCaseSensitiveFieldsAndBasedOnValidation {
+    $ws = New-TestWorkspace
+    $m = $ws.Bestin
+    $oldId = '2026-12-23_100000_bestin'
+    [void](New-ArchiveSetFixture -Archive $ws.Archive -SetId $oldId -MachineName 'bestin' -CreatedUtc '2026-12-23T10:00:00Z' -Files @{ 'TBK900.001' = 'older valid backup' })
+    $newId = '2026-12-23_110000_john'
+    $newDir = New-ArchiveSetFixture -Archive $ws.Archive -SetId $newId -MachineName 'john' -CreatedUtc '2026-12-23T11:00:00Z' -Files @{ 'TBK900_10000.001' = 'newer backup with case variants' }
+    $manifestPath = Join-Path $newDir 'manifest.json'
+    $rawBase = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8)
+    Write-TextFile -Path (Join-Path $m.Restore 'existing.txt') -Text 'keep existing restore'
+    $expectedWithSource = 'The newest backup from John is still syncing. Wait for Dropbox to finish, then click Download again.'
+    $expectedNoSource = 'The newest backup is still syncing. Wait for Dropbox to finish, then click Download again.'
+
+    $variants = New-Object System.Collections.ArrayList
+
+    [void]$variants.Add(@{
+        Name = 'wrong-case setId'
+        Detail = 'missing setId'
+        ExpectedSetId = ''
+        ExpectedMessage = $expectedWithSource
+        Mutate = {
+            param($o)
+            $p = $o.PSObject.Properties['setId']
+            $v = $p.Value
+            $o.PSObject.Properties.Remove('setId')
+            $o | Add-Member -NotePropertyName 'SetId' -NotePropertyValue $v
+        }
+    })
+
+    [void]$variants.Add(@{
+        Name = 'wrong-case files'
+        Detail = 'files must be a non-empty array'
+        ExpectedSetId = $newId
+        ExpectedMessage = $expectedWithSource
+        Mutate = {
+            param($o)
+            $p = $o.PSObject.Properties['files']
+            $v = $p.Value
+            $o.PSObject.Properties.Remove('files')
+            $o | Add-Member -NotePropertyName 'Files' -NotePropertyValue $v
+        }
+    })
+
+    [void]$variants.Add(@{
+        Name = 'wrong-case file size'
+        Detail = 'invalid size'
+        ExpectedSetId = $newId
+        ExpectedMessage = $expectedWithSource
+        Mutate = {
+            param($o)
+            $f = $o.files[0]
+            $p = $f.PSObject.Properties['size']
+            $v = $p.Value
+            $f.PSObject.Properties.Remove('size')
+            $f | Add-Member -NotePropertyName 'Size' -NotePropertyValue $v
+        }
+    })
+
+    [void]$variants.Add(@{
+        Name = 'wrong-case schemaVersion'
+        Detail = 'missing schemaVersion'
+        ExpectedSetId = $newId
+        ExpectedMessage = $expectedWithSource
+        Mutate = {
+            param($o)
+            $p = $o.PSObject.Properties['schemaVersion']
+            $v = $p.Value
+            $o.PSObject.Properties.Remove('schemaVersion')
+            $o | Add-Member -NotePropertyName 'SchemaVersion' -NotePropertyValue $v
+        }
+    })
+
+    [void]$variants.Add(@{
+        Name = 'wrong-case machineName'
+        Detail = 'missing machineName'
+        ExpectedSetId = $newId
+        ExpectedMessage = $expectedNoSource
+        Mutate = {
+            param($o)
+            $p = $o.PSObject.Properties['machineName']
+            $v = $p.Value
+            $o.PSObject.Properties.Remove('machineName')
+            $o | Add-Member -NotePropertyName 'MachineName' -NotePropertyValue $v
+        }
+    })
+
+    [void]$variants.Add(@{
+        Name = 'wrong-case basedOnSetId'
+        Detail = 'missing basedOnSetId'
+        ExpectedSetId = $newId
+        ExpectedMessage = $expectedWithSource
+        Mutate = {
+            param($o)
+            $o.PSObject.Properties.Remove('basedOnSetId')
+            $o | Add-Member -NotePropertyName 'BasedOnSetId' -NotePropertyValue $null
+        }
+    })
+
+    [void]$variants.Add(@{
+        Name = 'empty basedOnSetId'
+        Detail = 'basedOnSetId'
+        ExpectedSetId = $newId
+        ExpectedMessage = $expectedWithSource
+        Mutate = {
+            param($o)
+            $o.basedOnSetId = ''
+        }
+    })
+
+    [void]$variants.Add(@{
+        Name = 'whitespace basedOnSetId'
+        Detail = 'basedOnSetId'
+        ExpectedSetId = $newId
+        ExpectedMessage = $expectedWithSource
+        Mutate = {
+            param($o)
+            $o.basedOnSetId = '   '
+        }
+    })
+
+    $logCount = 0
+    foreach ($v in $variants) {
+        $obj = $rawBase | ConvertFrom-Json
+        & $v.Mutate $obj
+        Write-TextFile -Path $manifestPath -Text ($obj | ConvertTo-Json -Depth 10)
+        $snap = Get-ArchiveSnapshot -Archive $ws.Archive
+        $res = Invoke-TallySync -Operation Download -ConfigPath $m.ConfigPath
+        Assert-CleanInvocation -Result $res -ExpectedExitCode 1 -ExpectedMessage $v.ExpectedMessage -Context ('manifest variant ' + $v.Name)
+        Assert-RestoreFiles -RestoreDir $m.Restore -Expected @{ 'existing.txt' = 'keep existing restore' } -Context ('restore untouched ' + $v.Name)
+        Assert-Equal $snap (Get-ArchiveSnapshot -Archive $ws.Archive) ('archive unchanged ' + $v.Name)
+        Assert-False ([System.IO.File]::Exists($m.StateFile)) ('state not created ' + $v.Name)
+        $logCount = $logCount + 1
+        $logLines = @([System.IO.File]::ReadAllLines($m.LogFile))
+        Assert-Equal $logCount $logLines.Count ('violating manifest logged once ' + $v.Name)
+        $line = $logLines[$logCount - 1]
+        Assert-Contains $line 'operation=Download' ('manifest log operation ' + $v.Name)
+        Assert-Contains $line 'outcome=refusal' ('manifest log outcome ' + $v.Name)
+        Assert-Contains $line ('setId=' + $v.ExpectedSetId + ' |') ('manifest log set ID ' + $v.Name)
+        Assert-Contains $line $v.ExpectedMessage ('manifest log message ' + $v.Name)
+        Assert-Contains $line $v.Detail ('manifest log technical reason ' + $v.Name)
+    }
+    Assert-NoStageLeftovers -Machine $m -Context 'manifest case and basedOn validation'
+}
+
+function Test-DownloadAcceptsNullAndNonEmptyBasedOnSetId {
+    $ws = New-TestWorkspace
+    $m = $ws.Bestin
+    $id1 = '2026-12-23_100000_john'
+    $content1 = @{ 'TBK900.001' = 'first valid null basedOn set' }
+    [void](New-ArchiveSetFixture -Archive $ws.Archive -SetId $id1 -MachineName 'john' -CreatedUtc '2026-12-23T10:00:00Z' -Files $content1)
+    $res1 = Invoke-TallySync -Operation Download -ConfigPath $m.ConfigPath
+    $expected1 = Get-ExpectedDownloadMessage -DisplayName 'John' -SetId $id1 -CreatedUtc '2026-12-23T10:00:00Z'
+    Assert-CleanInvocation -Result $res1 -ExpectedExitCode 0 -ExpectedMessage $expected1 -Context 'null basedOnSetId download'
+    Assert-RestoreFiles -RestoreDir $m.Restore -Expected $content1 -Context 'null basedOnSetId restore'
+
+    $id2 = '2026-12-23_110000_john'
+    $content2 = @{ 'TBK900_10000.001' = 'second valid non-empty basedOn set' }
+    $dir2 = New-ArchiveSetFixture -Archive $ws.Archive -SetId $id2 -MachineName 'john' -CreatedUtc '2026-12-23T11:00:00Z' -Files $content2
+    $manifest = Read-JsonFile -Path (Join-Path $dir2 'manifest.json')
+    $manifest.basedOnSetId = $id1
+    Write-TextFile -Path (Join-Path $dir2 'manifest.json') -Text ($manifest | ConvertTo-Json -Depth 10)
+    $res2 = Invoke-TallySync -Operation Download -ConfigPath $m.ConfigPath
+    $expected2 = Get-ExpectedDownloadMessage -DisplayName 'John' -SetId $id2 -CreatedUtc '2026-12-23T11:00:00Z'
+    Assert-CleanInvocation -Result $res2 -ExpectedExitCode 0 -ExpectedMessage $expected2 -Context 'non-empty basedOnSetId download'
+    Assert-RestoreFiles -RestoreDir $m.Restore -Expected $content2 -Context 'non-empty basedOnSetId restore'
+    $state = Read-JsonFile -Path $m.StateFile
+    Assert-Equal $id2 ([string]$state.lastDownloadedSetId) 'non-empty basedOnSetId state set'
+    Assert-Equal $id2 ([string]$state.baseline.setId) 'non-empty basedOnSetId state baseline'
+    Assert-NoStageLeftovers -Machine $m -Context 'valid basedOnSetId downloads'
+}
+
+function Test-StateCaseSensitiveSchemaVersion {
+    $ws = New-TestWorkspace
+    $m = $ws.Bestin
+    $setId = '2026-12-23_130000_john'
+    [void](New-ArchiveSetFixture -Archive $ws.Archive -SetId $setId -MachineName 'john' -CreatedUtc '2026-12-23T13:00:00Z' -Files @{ 'TBK900_10000.001' = 'new backup data' })
+    Write-TextFile -Path (Join-Path $m.Restore 'existing.txt') -Text 'keep existing restore'
+    $restoreBefore = Get-ArchiveSnapshot -Archive $m.Restore
+    $archiveBefore = Get-ArchiveSnapshot -Archive $ws.Archive
+    $stateText = @'
+{
+  "SchemaVersion": 1,
+  "lastUploadedSetId": null,
+  "lastDownloadedSetId": null,
+  "baseline": null
+}
+'@
+    Write-TextFile -Path $m.StateFile -Text $stateText
+    $stateBefore = [System.IO.File]::ReadAllText($m.StateFile, [System.Text.Encoding]::UTF8)
+    $res = Invoke-TallySync -Operation Download -ConfigPath $m.ConfigPath
+    $expected = 'Backup transfer failed. Your existing files were kept. See C:\TallySync\logs\sync.log.'
+    Assert-CleanInvocation -Result $res -ExpectedExitCode 1 -ExpectedMessage $expected -Context 'wrong-case state schemaVersion'
+    Assert-Equal $restoreBefore (Get-ArchiveSnapshot -Archive $m.Restore) 'restore untouched after wrong-case state schemaVersion'
+    Assert-False ([System.IO.File]::Exists((Join-Path $m.Restore 'TBK900_10000.001'))) 'new set not copied after wrong-case state schemaVersion'
+    Assert-Equal $archiveBefore (Get-ArchiveSnapshot -Archive $ws.Archive) 'archive unchanged after wrong-case state schemaVersion'
+    Assert-Equal $stateBefore ([System.IO.File]::ReadAllText($m.StateFile, [System.Text.Encoding]::UTF8)) 'state file unchanged after wrong-case state schemaVersion'
+    Assert-NoStageLeftovers -Machine $m -Context 'wrong-case state schemaVersion'
+    $logLines = @([System.IO.File]::ReadAllLines($m.LogFile))
+    Assert-Equal 1 $logLines.Count 'wrong-case state schemaVersion logged once'
+    Assert-Contains $logLines[0] 'operation=Download' 'wrong-case state schemaVersion log operation'
+    Assert-Contains $logLines[0] 'outcome=failure' 'wrong-case state schemaVersion log outcome'
+    Assert-Contains $logLines[0] ('setId=' + $setId) 'wrong-case state schemaVersion log set ID'
+    Assert-Contains $logLines[0] $expected 'wrong-case state schemaVersion log message'
+    Assert-Contains $logLines[0] 'State read failed' 'wrong-case state schemaVersion log technical reason'
+    Assert-Contains $logLines[0] 'Unsupported state schemaVersion' 'wrong-case state schemaVersion log schema detail'
+}
+
 function Test-DownloadStagedReVerificationMismatchRefusal {
     $ws = New-TestWorkspace
     $m = $ws.Bestin
@@ -1519,6 +1760,103 @@ function Test-DownloadSwapRollbackOnStateWriteFailure {
     Assert-Contains $logLines[0] 'State update failed' 'state write rollback log technical reason'
 }
 
+function Test-DownloadSwapFailureRollsBackPreviousRestore {
+    $ws = New-TestWorkspace
+    $m = $ws.Bestin
+    $setId = '2026-12-23_120000_john'
+    $largeBytes = New-Object byte[] 16777216
+    [void](New-ArchiveSetFixture -Archive $ws.Archive -SetId $setId -MachineName 'john' -CreatedUtc '2026-12-23T12:00:00Z' -Files @{ 'TBK900_10000.001' = $largeBytes })
+    Write-TextFile -Path (Join-Path $m.Restore 'TBK900_001.001') -Text 'previous restore tally file'
+    Write-TextFile -Path (Join-Path $m.Restore 'old-extra.txt') -Text 'previous restore extra'
+    $oldSub = Join-Path $m.Restore 'old-sub'
+    [void][System.IO.Directory]::CreateDirectory($oldSub)
+    Write-TextFile -Path (Join-Path $oldSub 'nested.txt') -Text 'previous nested restore file'
+    $restoreBefore = Get-ArchiveSnapshot -Archive $m.Restore
+    $archiveBefore = Get-ArchiveSnapshot -Archive $ws.Archive
+
+    $watcherPath = Join-Path $ws.Root 'swap-lock-watcher.ps1'
+    $readyPath = Join-Path $ws.Root 'swap-lock-watcher.ready'
+    $donePath = Join-Path $ws.Root 'swap-lock-watcher.done'
+    $watcherLines = @(
+        'param([string]$StagingDir, [string]$WorkDir, [string]$RestoreDir, [string]$ReadyFile, [string]$DoneFile)',
+        '$ErrorActionPreference = ''Stop''',
+        '$cs = @''',
+        'using System;',
+        'using System.Runtime.InteropServices;',
+        'using Microsoft.Win32.SafeHandles;',
+        'public static class TallySwapDirLock {',
+        '    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]',
+        '    private static extern SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);',
+        '    public static SafeFileHandle OpenDirectoryReadShareRead(string path) {',
+        '        return CreateFileW(path, 0x80000000u, 0x00000001u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);',
+        '    }',
+        '}',
+        '''@',
+        'Add-Type -TypeDefinition $cs',
+        '[System.IO.File]::WriteAllText($ReadyFile, ''ready'')',
+        '$deadline = (Get-Date).AddSeconds(30)',
+        'while (-not [System.IO.Directory]::Exists($StagingDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 1 }',
+        '$handle = $null',
+        '$released = $false',
+        'try {',
+        '    if ([System.IO.Directory]::Exists($StagingDir)) {',
+        '        $handle = [TallySwapDirLock]::OpenDirectoryReadShareRead($StagingDir)',
+        '        if ($null -ne $handle -and -not $handle.IsInvalid) {',
+        '            [System.IO.File]::WriteAllText([System.IO.Path]::Combine($StagingDir, ''EXTRA_UNLISTED.txt''), ''unexpected staged entry'')',
+        '            $sawRollback = $false',
+        '            $deadline2 = (Get-Date).AddSeconds(30)',
+        '            while ((Get-Date) -lt $deadline2 -and -not $sawRollback) {',
+        '                $rollbackDirs = @([System.IO.Directory]::GetDirectories($WorkDir, ''restore-old-*''))',
+        '                if ($rollbackDirs.Count -gt 0) { $sawRollback = $true } else { Start-Sleep -Milliseconds 1 }',
+        '            }',
+        '            if ($sawRollback) {',
+        '                $deadline3 = (Get-Date).AddSeconds(30)',
+        '                while ((Get-Date) -lt $deadline3 -and -not [System.IO.Directory]::Exists($RestoreDir)) { Start-Sleep -Milliseconds 1 }',
+        '                if ([System.IO.Directory]::Exists($RestoreDir)) { $released = $true }',
+        '            }',
+        '        }',
+        '    }',
+        '} finally {',
+        '    if ($null -ne $handle) { try { $handle.Dispose() } catch { } }',
+        '}',
+        'if ($released) { [System.IO.File]::WriteAllText($DoneFile, ''released'') } else { [System.IO.File]::WriteAllText($DoneFile, ''finished'') }'
+    )
+    Write-TextFile -Path $watcherPath -Text ($watcherLines -join "`r`n")
+
+    $proc = $null
+    $res = $null
+    try {
+        $proc = Start-ChildPowerShellScript -ScriptPath $watcherPath -Arguments @((Join-Path $m.WorkDir 'restore.new'), $m.WorkDir, $m.Restore, $readyPath, $donePath)
+        Assert-True (Wait-ForFile -Path $readyPath -TimeoutMs 10000) 'swap lock watcher ready'
+        $res = Invoke-TallySync -Operation Download -ConfigPath $m.ConfigPath
+        [void](Wait-ForFile -Path $donePath -TimeoutMs 5000)
+    } finally {
+        Stop-ChildProcess -Process $proc
+    }
+
+    $expected = 'Backup transfer failed. Your existing files were kept. See C:\TallySync\logs\sync.log.'
+    Assert-CleanInvocation -Result $res -ExpectedExitCode 1 -ExpectedMessage $expected -Context 'swap failure rollback'
+    Assert-True ([System.IO.File]::Exists($donePath)) 'swap lock watcher wrote result'
+    if ([System.IO.File]::Exists($donePath)) {
+        Assert-Equal 'released' ([System.IO.File]::ReadAllText($donePath)) 'swap lock watcher engaged during swap and released after failed swap'
+    }
+    Assert-Equal $restoreBefore (Get-ArchiveSnapshot -Archive $m.Restore) 'previous restore tree restored after swap failure'
+    Assert-False ([System.IO.File]::Exists((Join-Path $m.Restore 'TBK900_10000.001'))) 'new set file not left mixed after swap failure rollback'
+    Assert-False ([System.IO.File]::Exists((Join-Path $m.Restore 'EXTRA_UNLISTED.txt'))) 'staged extra file not left in restore after rollback'
+    Assert-Equal $archiveBefore (Get-ArchiveSnapshot -Archive $ws.Archive) 'archive unchanged after swap failure'
+    Assert-False ([System.IO.File]::Exists($m.StateFile)) 'state not written after swap failure'
+    Assert-NoStageLeftovers -Machine $m -Context 'swap failure rollback'
+    $logLines = @([System.IO.File]::ReadAllLines($m.LogFile))
+    Assert-Equal 1 $logLines.Count 'swap failure rollback logged once'
+    Assert-Contains $logLines[0] 'operation=Download' 'swap failure rollback log operation'
+    Assert-Contains $logLines[0] 'outcome=failure' 'swap failure rollback log outcome'
+    Assert-Contains $logLines[0] ('setId=' + $setId) 'swap failure rollback log set ID'
+    Assert-Contains $logLines[0] $expected 'swap failure rollback log message'
+    Assert-Contains $logLines[0] 'Restore swap failed' 'swap failure rollback log technical reason'
+    Assert-Contains $logLines[0] 'Could not rename staged restore folder into place' 'swap failure rollback log rename detail'
+    Assert-Contains $logLines[0] 'final restore folder verification failed after copy' 'swap failure rollback log verification detail'
+}
+
 function Test-EmptyOutboxRefusal {
     $ws = New-TestWorkspace
     $m = $ws.Bestin
@@ -1618,7 +1956,7 @@ function Test-SameSecondSetIdCollisionSuffix {
 
     $now = Get-Date
     $seeded = @{}
-    for ($offset = -1; $offset -le 15; $offset++) {
+    for ($offset = -5; $offset -le 45; $offset++) {
         $t = $now.AddSeconds($offset)
         $stamp = $t.ToString('yyyy-MM-dd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
         $baseId = $stamp + '_bestin'
@@ -2604,10 +2942,14 @@ Run-Test -Name 'Download restore file locked refusal' -Body { Test-DownloadResto
 Run-Test -Name 'Download missing Dropbox archive refusal' -Body { Test-DownloadMissingArchiveRefusal }
 Run-Test -Name 'Download malformed manifest aborts without fallback' -Body { Test-DownloadMalformedManifestNoFallback }
 Run-Test -Name 'Download invalid or unsupported manifest schema aborts without fallback' -Body { Test-DownloadInvalidManifestSchemasNoFallback }
+Run-Test -Name 'Download rejects wrong-case manifest fields and empty basedOnSetId without fallback' -Body { Test-DownloadManifestCaseSensitiveFieldsAndBasedOnValidation }
+Run-Test -Name 'Download accepts null and non-empty basedOnSetId in valid manifests' -Body { Test-DownloadAcceptsNullAndNonEmptyBasedOnSetId }
+Run-Test -Name 'Download rejects wrong-case state schemaVersion without touching restore, archive, or state' -Body { Test-StateCaseSensitiveSchemaVersion }
 Run-Test -Name 'Download staged re-verification mismatch refuses without touching restore' -Body { Test-DownloadStagedReVerificationMismatchRefusal }
 Run-Test -Name 'Download restore file locked in nested folder refusal' -Body { Test-DownloadRestoreLockedNestedFileRefusal }
 Run-Test -Name 'Download creates absent or empty restore folder and swaps cleanly' -Body { Test-DownloadCreatesRestoreOnDemandAbsentAndEmpty }
 Run-Test -Name 'Download post-swap state write failure rolls back previous restore' -Body { Test-DownloadSwapRollbackOnStateWriteFailure }
+Run-Test -Name 'Download induced swap failure rolls back previous restore and cleans staging' -Body { Test-DownloadSwapFailureRollsBackPreviousRestore }
 Run-Test -Name 'Stale upload guard refuses other-PC newer different content and leaves everything intact' -Body { Test-UploadGuardRefusesStaleUploadFromOtherPc }
 Run-Test -Name 'Stale upload guard refuses other-PC set when baseline is absent' -Body { Test-UploadGuardRefusesWithoutBaseline }
 Run-Test -Name 'Stale upload guard allows upload when archive has no sets' -Body { Test-UploadGuardAllowsWhenNoArchiveSets }

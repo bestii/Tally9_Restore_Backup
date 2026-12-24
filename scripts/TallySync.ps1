@@ -47,6 +47,18 @@ function New-TallyResult {
     }
 }
 
+function Get-ExactJsonProperty {
+    param(
+        $Object,
+        [string]$Name
+    )
+    if ($null -eq $Object) { return $null }
+    foreach ($prop in @($Object.PSObject.Properties)) {
+        if ($prop.Name -ceq $Name) { return $prop }
+    }
+    return $null
+}
+
 function Read-TallyConfig {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Config path is empty.' }
@@ -65,7 +77,7 @@ function Read-TallyConfig {
     $required = @('machineName', 'displayName', 'dropboxArchiveDir', 'backupOutboxDir', 'restoreDir', 'stateDir', 'logDir', 'workDir')
     $cfg = @{}
     foreach ($name in $required) {
-        $prop = $obj.PSObject.Properties[$name]
+        $prop = Get-ExactJsonProperty -Object $obj -Name $name
         if ($null -eq $prop) { throw ('Missing config field: ' + $name) }
         $value = $prop.Value
         if ($value -isnot [string]) { throw ('Config field is not a string: ' + $name) }
@@ -80,7 +92,9 @@ function Read-TallyConfig {
     $pathFields = @('dropboxArchiveDir', 'backupOutboxDir', 'restoreDir', 'stateDir', 'logDir', 'workDir')
     foreach ($field in $pathFields) {
         $p = $cfg[$field]
-        if (-not [System.IO.Path]::IsPathRooted($p)) {
+        $driveAbsolute = ($p -match '^[A-Za-z]:[\\/]')
+        $uncAbsolute = ($p -match '^\\\\[^\\/]+[\\/][^\\/]+')
+        if (-not $driveAbsolute -and -not $uncAbsolute) {
             throw ('Config path is not absolute: ' + $field)
         }
         if ($p -match '[*?"<>|]') {
@@ -432,21 +446,31 @@ function Test-PublishedArchiveSet {
     if ($null -eq $m -or $m -isnot [System.Management.Automation.PSCustomObject]) {
         throw 'Published manifest.json is not an object.'
     }
-    if ([int]$m.schemaVersion -ne 1) { throw 'Published manifest schemaVersion is not 1.' }
-    if ([string]$m.setId -cne [string]$ExpectedManifest['setId']) { throw 'Published manifest setId does not match.' }
-    if ([string]$m.machineName -cne [string]$ExpectedManifest['machineName']) { throw 'Published manifest machineName does not match.' }
-    if ([string]$m.createdUtc -cne [string]$ExpectedManifest['createdUtc']) { throw 'Published manifest createdUtc does not match.' }
+    $schemaProp = Get-ExactJsonProperty -Object $m -Name 'schemaVersion'
+    if ($null -eq $schemaProp -or [int]$schemaProp.Value -ne 1) { throw 'Published manifest schemaVersion is not 1.' }
+    $setIdProp = Get-ExactJsonProperty -Object $m -Name 'setId'
+    if ($null -eq $setIdProp -or [string]$setIdProp.Value -cne [string]$ExpectedManifest['setId']) { throw 'Published manifest setId does not match.' }
+    $machineProp = Get-ExactJsonProperty -Object $m -Name 'machineName'
+    if ($null -eq $machineProp -or [string]$machineProp.Value -cne [string]$ExpectedManifest['machineName']) { throw 'Published manifest machineName does not match.' }
+    $createdProp = Get-ExactJsonProperty -Object $m -Name 'createdUtc'
+    if ($null -eq $createdProp -or [string]$createdProp.Value -cne [string]$ExpectedManifest['createdUtc']) { throw 'Published manifest createdUtc does not match.' }
 
+    $basedProp = Get-ExactJsonProperty -Object $m -Name 'basedOnSetId'
+    if ($null -eq $basedProp) { throw 'Published manifest basedOnSetId does not match.' }
     $expectedBased = $ExpectedManifest['basedOnSetId']
     if ($null -eq $expectedBased) {
-        if ($null -ne $m.basedOnSetId) { throw 'Published manifest basedOnSetId should be null.' }
+        if ($null -ne $basedProp.Value) { throw 'Published manifest basedOnSetId should be null.' }
     } else {
-        if ($null -eq $m.basedOnSetId -or [string]$m.basedOnSetId -cne [string]$expectedBased) {
+        if ($null -eq $basedProp.Value -or [string]$basedProp.Value -cne [string]$expectedBased) {
             throw 'Published manifest basedOnSetId does not match.'
         }
     }
 
-    $actualFiles = @($m.files)
+    $filesProp = Get-ExactJsonProperty -Object $m -Name 'files'
+    if ($null -eq $filesProp -or $null -eq $filesProp.Value) {
+        throw 'Published manifest file count does not match.'
+    }
+    $actualFiles = @($filesProp.Value)
     $expectedFiles = @($ExpectedManifest['files'])
     if ($actualFiles.Count -ne $expectedFiles.Count) {
         throw 'Published manifest file count does not match.'
@@ -455,11 +479,15 @@ function Test-PublishedArchiveSet {
         $exp = $expectedFiles[$i]
         $act = $actualFiles[$i]
         $expName = [string]$exp['name']
-        $actName = [string]$act.name
+        $actNameProp = Get-ExactJsonProperty -Object $act -Name 'name'
+        if ($null -eq $actNameProp) { throw ('Published manifest file name mismatch at index ' + $i) }
+        $actName = [string]$actNameProp.Value
         if ($actName -cne $expName) { throw ('Published manifest file name mismatch at index ' + $i) }
         if (-not (Test-PlainFileName -Name $actName)) { throw ('Published manifest file name is not a plain filename: ' + $actName) }
-        if ([long]$act.size -ne [long]$exp['size']) { throw ('Published manifest size mismatch for ' + $expName) }
-        if ([string]$act.sha256 -cne [string]$exp['sha256']) { throw ('Published manifest hash mismatch for ' + $expName) }
+        $actSizeProp = Get-ExactJsonProperty -Object $act -Name 'size'
+        if ($null -eq $actSizeProp -or [long]$actSizeProp.Value -ne [long]$exp['size']) { throw ('Published manifest size mismatch for ' + $expName) }
+        $actShaProp = Get-ExactJsonProperty -Object $act -Name 'sha256'
+        if ($null -eq $actShaProp -or [string]$actShaProp.Value -cne [string]$exp['sha256']) { throw ('Published manifest hash mismatch for ' + $expName) }
 
         $filePath = [System.IO.Path]::Combine($SetDir, $expName)
         if (-not [System.IO.File]::Exists($filePath)) { throw ('Published file is missing: ' + $expName) }
@@ -497,21 +525,21 @@ function Read-TallyState {
     if ($null -eq $obj -or $obj -isnot [System.Management.Automation.PSCustomObject]) {
         throw 'State file is not a JSON object.'
     }
-    $sv = $obj.PSObject.Properties['schemaVersion']
+    $sv = Get-ExactJsonProperty -Object $obj -Name 'schemaVersion'
     if ($null -eq $sv -or [int]$sv.Value -ne 1) { throw 'Unsupported state schemaVersion.' }
 
     $state = New-DefaultState
-    $lu = $obj.PSObject.Properties['lastUploadedSetId']
+    $lu = Get-ExactJsonProperty -Object $obj -Name 'lastUploadedSetId'
     if ($null -ne $lu -and $null -ne $lu.Value) { $state['lastUploadedSetId'] = [string]$lu.Value }
-    $ld = $obj.PSObject.Properties['lastDownloadedSetId']
+    $ld = Get-ExactJsonProperty -Object $obj -Name 'lastDownloadedSetId'
     if ($null -ne $ld -and $null -ne $ld.Value) { $state['lastDownloadedSetId'] = [string]$ld.Value }
-    $b = $obj.PSObject.Properties['baseline']
+    $b = Get-ExactJsonProperty -Object $obj -Name 'baseline'
     if ($null -ne $b -and $null -ne $b.Value) {
         $bo = $b.Value
-        $bset = $bo.PSObject.Properties['setId']
-        $bmach = $bo.PSObject.Properties['machineName']
-        $bcreated = $bo.PSObject.Properties['createdUtc']
-        $bfp = $bo.PSObject.Properties['contentFingerprint']
+        $bset = Get-ExactJsonProperty -Object $bo -Name 'setId'
+        $bmach = Get-ExactJsonProperty -Object $bo -Name 'machineName'
+        $bcreated = Get-ExactJsonProperty -Object $bo -Name 'createdUtc'
+        $bfp = Get-ExactJsonProperty -Object $bo -Name 'contentFingerprint'
         if ($null -eq $bset -or $null -eq $bmach -or $null -eq $bcreated -or $null -eq $bfp) {
             throw 'State baseline is incomplete.'
         }
@@ -616,16 +644,16 @@ function Read-ArchiveManifest {
         return $result
     }
 
-    $machProp = $m.PSObject.Properties['machineName']
+    $machProp = Get-ExactJsonProperty -Object $m -Name 'machineName'
     if ($null -ne $machProp -and $machProp.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($machProp.Value)) {
         $result.MachineName = $machProp.Value.Trim()
     }
-    $sidProp = $m.PSObject.Properties['setId']
+    $sidProp = Get-ExactJsonProperty -Object $m -Name 'setId'
     if ($null -ne $sidProp -and $sidProp.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($sidProp.Value)) {
         $result.SetId = $sidProp.Value
     }
 
-    $svProp = $m.PSObject.Properties['schemaVersion']
+    $svProp = Get-ExactJsonProperty -Object $m -Name 'schemaVersion'
     if ($null -eq $svProp -or $null -eq $svProp.Value) {
         $result.Error = 'manifest.json is missing schemaVersion.'
         return $result
@@ -665,7 +693,7 @@ function Read-ArchiveManifest {
         return $result
     }
 
-    $createdProp = $m.PSObject.Properties['createdUtc']
+    $createdProp = Get-ExactJsonProperty -Object $m -Name 'createdUtc'
     if ($null -eq $createdProp -or $createdProp.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($createdProp.Value)) {
         $result.Error = 'manifest.json is missing createdUtc.'
         return $result
@@ -683,17 +711,19 @@ function Read-ArchiveManifest {
         return $result
     }
 
-    $basedProp = $m.PSObject.Properties['basedOnSetId']
+    $basedProp = Get-ExactJsonProperty -Object $m -Name 'basedOnSetId'
     if ($null -eq $basedProp) {
         $result.Error = 'manifest.json is missing basedOnSetId.'
         return $result
     }
-    if ($null -ne $basedProp.Value -and $basedProp.Value -isnot [string]) {
-        $result.Error = 'manifest basedOnSetId must be a string or null.'
-        return $result
+    if ($null -ne $basedProp.Value) {
+        if ($basedProp.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($basedProp.Value)) {
+            $result.Error = 'manifest basedOnSetId must be a non-empty string or null.'
+            return $result
+        }
     }
 
-    $filesProp = $m.PSObject.Properties['files']
+    $filesProp = Get-ExactJsonProperty -Object $m -Name 'files'
     if ($null -eq $filesProp -or $null -eq $filesProp.Value -or $filesProp.Value -isnot [System.Array]) {
         $result.Error = 'manifest.json files must be a non-empty array.'
         return $result
@@ -711,7 +741,7 @@ function Read-ArchiveManifest {
             $result.Error = 'manifest files entry is not an object.'
             return $result
         }
-        $nameProp = $item.PSObject.Properties['name']
+        $nameProp = Get-ExactJsonProperty -Object $item -Name 'name'
         if ($null -eq $nameProp -or $nameProp.Value -isnot [string] -or [string]::IsNullOrEmpty($nameProp.Value)) {
             $result.Error = 'manifest file entry is missing name.'
             return $result
@@ -732,7 +762,7 @@ function Read-ArchiveManifest {
         }
         $seenNames[$nameKey] = $true
 
-        $sizeProp = $item.PSObject.Properties['size']
+        $sizeProp = Get-ExactJsonProperty -Object $item -Name 'size'
         if ($null -eq $sizeProp -or $null -eq $sizeProp.Value -or $sizeProp.Value -is [string] -or $sizeProp.Value -is [bool]) {
             $result.Error = ('manifest file entry has invalid size: ' + $fileName)
             return $result
@@ -747,7 +777,7 @@ function Read-ArchiveManifest {
             return $result
         }
 
-        $shaProp = $item.PSObject.Properties['sha256']
+        $shaProp = Get-ExactJsonProperty -Object $item -Name 'sha256'
         if ($null -eq $shaProp -or $shaProp.Value -isnot [string]) {
             $result.Error = ('manifest file entry is missing sha256: ' + $fileName)
             return $result
